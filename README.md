@@ -14,11 +14,14 @@ HTML5 replacement for Supermicro's legacy Java-based iKVM remote console. Full r
 
 ## Tested Hardware
 
-> **This has been developed and tested on a single board. It may or may not work on yours.**
+> Compatibility can vary by BMC firmware. The table records the functions verified on each board.
 
 | Board | BMC Chip | Firmware | Status |
 |-------|----------|----------|--------|
 | **Supermicro X9SCL/X9SCM** | Nuvoton WPCM450 | ATEN 2016-11-10 (v0352) | Working |
+| **Supermicro X9SRL-F** | ATEN/Hermon | Exact revision unrecorded. TLS 1.0 observed. | Live 1024×768 video and keyboard verified. Virtual media untested. |
+
+For the tested X9SRL-F, start the viewer with `--legacy-tls --https-only`. The legacy TLS option applies to the viewer's HTTPS connection to the BMC.
 
 The ATEN iKVM protocol is used across many Supermicro generations (X7 through X11), so there's a reasonable chance this works on similar boards. However, the protocol has quirks that vary between firmware versions.
 
