@@ -20,3 +20,6 @@ novnc/ikvm.html
 
 # Claude project files
 .claude/
+
+# Local Compose settings
+.env

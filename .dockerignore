@@ -1,0 +1,9 @@
+.git
+.env
+__pycache__/
+**/__pycache__/
+*.jnlp
+ipmi_login_page.html
+ipmi_utils.js
+ipmi_ikvm_page.html
+novnc/ikvm.html
