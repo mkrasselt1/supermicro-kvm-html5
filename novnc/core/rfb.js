@@ -136,6 +136,9 @@ export default class RFB extends EventTargetMixin {
         this._rfbMaxVersion = 3.8;
         this._rfbTightVNC = false;
         this._rfbAtenIKVM = false;
+        this._atenNoSignal = true;
+        this._atenFramePoll = null;
+        this._atenKeepAlive = null;
         this._rfbVeNCryptState = 0;
         this._rfbXvpVer = 0;
 
@@ -666,6 +669,8 @@ export default class RFB extends EventTargetMixin {
         }
         clearTimeout(this._resizeTimeout);
         clearTimeout(this._mouseMoveTimer);
+        clearTimeout(this._atenFramePoll);
+        clearInterval(this._atenKeepAlive);
         Log.Debug("<< RFB.disconnect");
     }
 
@@ -2342,9 +2347,15 @@ export default class RFB extends EventTargetMixin {
             // ATEN iKVM: start with large size, actual size comes from first FBU
             Log.Info("ATEN iKVM mode: using initial large framebuffer, will resize on first update");
             this._resize(width || 1024, height || 768);
-            // Don't send pixelFormat - ATEN ignores it and lies about depth
+            // An ATEN probe uses the legacy 640×480 bounds because ServerInit
+            // can report stale dimensions while the host is blanking its output.
             this._sendEncodings();
-            RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
+            this._requestAtenFrame(false);
+            this._atenKeepAlive = setInterval(() => {
+                this._sock.sQpush8(22);
+                this._sock.sQpush8(1);
+                this._sock.flush();
+            }, 3000);
         } else {
             this._resize(width, height);
             RFB.messages.pixelFormat(this._sock, this._fbDepth, true);
@@ -2705,6 +2716,12 @@ export default class RFB extends EventTargetMixin {
         return true;
     }
 
+    _requestAtenFrame(incremental) {
+        const width = this._atenNoSignal ? 639 : this._fbWidth;
+        const height = this._atenNoSignal ? 479 : this._fbHeight;
+        RFB.messages.fbUpdateRequest(this._sock, incremental, 0, 0, width, height);
+    }
+
     _normalMsg() {
         let msgType;
         if (this._FBU.rects > 0) {
@@ -2748,9 +2765,22 @@ export default class RFB extends EventTargetMixin {
             case 0:  // FramebufferUpdate
                 ret = this._framebufferUpdate();
                 if (ret && !this._enabledContinuousUpdates) {
-                    RFB.messages.fbUpdateRequest(this._sock, !this._atenHermonNeedsFullFrame,
-                                                 0, 0, this._fbWidth, this._fbHeight);
-                    this._atenHermonNeedsFullFrame = false;
+                    if (!this._rfbAtenIKVM) {
+                        RFB.messages.fbUpdateRequest(this._sock, true, 0, 0,
+                                                     this._fbWidth, this._fbHeight);
+                    } else if (this._atenNoSignal) {
+                        if (this._atenFramePoll === null) {
+                            this._atenFramePoll = setTimeout(() => {
+                                this._atenFramePoll = null;
+                                this._requestAtenFrame(false);
+                            }, 1000);
+                        }
+                    } else {
+                        clearTimeout(this._atenFramePoll);
+                        this._atenFramePoll = null;
+                        this._requestAtenFrame(!this._atenHermonNeedsFullFrame);
+                        this._atenHermonNeedsFullFrame = false;
+                    }
                 }
                 return ret;
 
@@ -2829,9 +2859,15 @@ export default class RFB extends EventTargetMixin {
                 /* Encodings are signed */
                 this._FBU.encoding >>= 0;
 
-                // ATEN iKVM uses encoding 0x00 when it means HERMON (0x59)
-                if (this._rfbAtenIKVM && this._FBU.encoding === 0x00) {
-                    this._FBU.encoding = encodings.encodingAtenHermon;
+                if (this._rfbAtenIKVM) {
+                    const noSignal = this._FBU.width === 64896 && this._FBU.height === 65056;
+                    if (this._atenNoSignal && !noSignal) this._atenHermonNeedsFullFrame = true;
+                    this._atenNoSignal = noSignal;
+
+                    // ATEN iKVM uses encoding 0x00 when it means HERMON (0x59)
+                    if (this._FBU.encoding === 0x00) {
+                        this._FBU.encoding = encodings.encodingAtenHermon;
+                    }
                 }
             }
 
