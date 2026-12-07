@@ -113,7 +113,7 @@ Options:
 ## Known Issues & Limitations
 
 - The BMC only allows one KVM session at a time
-- Session tokens expire — if disconnected, restart the server
+- If the link drops or the session expires, wait for the BMC to become reachable, then select **Reconnect**. The viewer can renew sessions opened with a BMC username and password. If you started with a JNLP file, an expired ticket requires a fresh file.
 - The ATEN video decoder may produce visual artifacts in some screen modes
 - Virtual media requires SMBv1 (the BMC's client is old)
 - Port 445 may be blocked by Windows' own SMB server (falls back to 10445)
@@ -124,7 +124,7 @@ This started as a weekend project to replace a broken Java applet. There's plent
 
 - **Test on more boards** — Report success/failure with your hardware
 - **Video quality** — The AST2100 decoder could be optimized
-- **Auto-reconnect** — Handle session timeouts gracefully
+- **Auto-reconnect** — Retry transient disconnects with backoff
 - **Direct ISO streaming** — Use the port 623 protocol instead of SMB
 - **TLS support** — Some newer BMCs require TLS-wrapped VNC
 
