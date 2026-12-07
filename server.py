@@ -16,6 +16,7 @@ import http.server
 import json
 import os
 import re
+import secrets
 import ssl
 import struct
 import sys
@@ -31,6 +32,7 @@ from pathlib import Path
 try:
     import websockets
     from websockets.asyncio.server import serve as ws_serve
+    from websockets.exceptions import ConnectionClosed
     HAS_WEBSOCKETS = True
 except ImportError:
     HAS_WEBSOCKETS = False
@@ -42,13 +44,17 @@ SCRIPT_DIR = Path(__file__).parent
 NOVNC_DIR = SCRIPT_DIR / "novnc"
 
 
-def make_ssl_context():
+def make_ssl_context(legacy_tls=False):
     """Create an SSL context that ignores certificate errors (BMC uses self-signed)."""
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     # Use a more permissive set of ciphers for old BMC firmware
     ctx.set_ciphers('DEFAULT:@SECLEVEL=0')
+    if legacy_tls:
+        # OpenSSL defines bit 2 as SSL_OP_LEGACY_SERVER_CONNECT.
+        # Older Python versions do not expose the constant.
+        ctx.options |= getattr(ssl, 'OP_LEGACY_SERVER_CONNECT', 0x4)
     try:
         ctx.minimum_version = ssl.TLSVersion.TLSv1
     except (AttributeError, ValueError):
@@ -56,17 +62,19 @@ def make_ssl_context():
     return ctx
 
 
-def ipmi_login(bmc_host, username, password):
+def ipmi_login(bmc_host, username, password, *, https_only=False, legacy_tls=False):
     """Login to the IPMI BMC web interface and return session cookie."""
 
     # Supermicro/ATEN BMCs use plaintext credentials in the POST body
     post_data = f"name={urllib.parse.quote(username)}&pwd={urllib.parse.quote(password)}"
 
-    for scheme in ['https', 'http']:
+    schemes = ('https',) if https_only else ('https', 'http')
+    for scheme in schemes:
         print(f"[AUTH] Trying {scheme}://{bmc_host}/cgi/login.cgi")
+        conn = None
         try:
             if scheme == 'https':
-                ctx = make_ssl_context()
+                ctx = make_ssl_context(legacy_tls)
                 conn = http.client.HTTPSConnection(bmc_host, timeout=10, context=ctx)
             else:
                 conn = http.client.HTTPConnection(bmc_host, timeout=10)
@@ -84,14 +92,16 @@ def ipmi_login(bmc_host, username, password):
                         sid = header_value.split('SID=')[1].split(';')[0]
 
             if sid:
-                print(f"[AUTH] Login OK! SID={sid}")
+                print('[AUTH] Login OK')
                 return {'SID': sid}, body, scheme
             else:
                 print(f"[AUTH] No SID cookie in response (login may have failed)")
 
-            conn.close()
         except Exception as e:
             print(f"[AUTH] {scheme} failed: {e}")
+        finally:
+            if conn is not None:
+                conn.close()
 
     return {}, "", "http"
 
@@ -106,7 +116,6 @@ def load_jnlp_file(jnlp_path):
     main_class = root.find('.//application-desc')
     mc = main_class.get('main-class', '') if main_class is not None else ''
     print(f"[AUTH] Main class: {mc}")
-    print(f"[AUTH] Arguments: {args}")
 
     if 'KVMMain' in mc and len(args) >= 5:
         return {
@@ -133,7 +142,7 @@ def load_jnlp_file(jnlp_path):
     return None
 
 
-def get_ikvm_session(bmc_host, cookies, scheme='http'):
+def get_ikvm_session(bmc_host, cookies, scheme='http', *, legacy_tls=False):
     """Fetch the iKVM JNLP and extract session credentials."""
     import time
     sid = cookies.get('SID', '')
@@ -152,7 +161,7 @@ def get_ikvm_session(bmc_host, cookies, scheme='http'):
 
         try:
             if scheme == 'https':
-                ctx = make_ssl_context()
+                ctx = make_ssl_context(legacy_tls)
                 conn = http.client.HTTPSConnection(bmc_host, timeout=10, context=ctx)
             else:
                 conn = http.client.HTTPConnection(bmc_host, timeout=10)
@@ -194,7 +203,6 @@ def get_ikvm_session(bmc_host, cookies, scheme='http'):
 
             root = ET.fromstring(jnlp_content)
             args = [arg.text for arg in root.findall('.//argument')]
-            print(f"[AUTH] JNLP arguments: {args}")
 
             if len(args) >= 5:
                 return {
@@ -221,16 +229,208 @@ def get_ikvm_session(bmc_host, cookies, scheme='http'):
     }
 
 
+def authenticate_bmc(args, *, require_sid=False, https_only=False):
+    https_only = https_only or args.https_only
+    cookies, _, scheme = ipmi_login(
+        args.bmc_host, args.username, args.password,
+        https_only=https_only, legacy_tls=args.legacy_tls,
+    )
+    if not cookies.get("SID") and (require_sid or https_only):
+        return None, None, None
+    session = get_ikvm_session(args.bmc_host, cookies, scheme, legacy_tls=args.legacy_tls)
+    return session, scheme, cookies.get("SID")
+
+
+class ConsoleControl:
+    """One controller per viewer process, with read-only video for other browsers."""
+
+    def __init__(self):
+        self.owner = None
+        self.token = None
+        self.peers = {}
+        self.request = None
+        self.transfer = asyncio.Lock()
+        self.relay = None
+        self.relay_closed = asyncio.Event()
+        self.relay_closed.set()
+
+    def controls(self, token):
+        current = self.token
+        return bool(current and token and token.isascii() and secrets.compare_digest(current, token))
+
+    async def change_owner(self, peer):
+        if peer is self.owner:
+            return
+        previous = self.owner
+        self.token = None
+        self.owner = None
+        requester = self.clear_request()
+        if requester is not None and requester is not peer:
+            await self.notify(requester, {'type': 'expired'})
+        if self.relay is not None:
+            await self.relay.close(1000, 'Console control released')
+            await self.relay_closed.wait()
+        if previous in self.peers:
+            await self.notify(previous, {'type': 'observer'})
+        if peer in self.peers:
+            self.owner = peer
+            self.token = secrets.token_hex(32)
+            await self.notify(peer, {'type': 'controller', 'token': self.token,
+                                     'renew': previous is not None})
+            await self.notify_viewers()
+
+    async def notify(self, peer, message):
+        try:
+            await peer.send(json.dumps(message))
+        except ConnectionClosed:
+            pass
+
+    async def notify_viewers(self):
+        if self.owner is not None:
+            await self.notify(self.owner, {'type': 'viewers', 'present': len(self.peers) > 1})
+
+    def clear_request(self):
+        if self.request is not None:
+            requester, timer = self.request
+            timer.cancel()
+            self.request = None
+            return requester
+
+    async def expire_request(self, peer):
+        async with self.transfer:
+            if self.request is not None and self.request[0] is peer:
+                self.clear_request()
+                await self.notify(peer, {'type': 'expired'})
+                await self.notify(self.owner, {'type': 'clear-request'})
+
+    async def command(self, peer, action):
+        async with self.transfer:
+            if action == 'take' and peer is not self.owner:
+                await self.change_owner(peer)
+            elif action == 'request' and peer is not self.owner:
+                if self.owner is None:
+                    await self.change_owner(peer)
+                elif self.request is not None:
+                    await self.notify(peer, {'type': 'busy'})
+                else:
+                    loop = asyncio.get_running_loop()
+                    timer = loop.call_later(30, lambda: asyncio.create_task(self.expire_request(peer)))
+                    self.request = (peer, timer)
+                    await self.notify(self.owner, {'type': 'request'})
+            elif action in ('allow', 'deny') and peer is self.owner and self.request is not None:
+                requester = self.clear_request()
+                await self.notify(peer, {'type': 'clear-request'})
+                if action == 'allow':
+                    await self.change_owner(requester)
+                else:
+                    await self.notify(requester, {'type': 'denied'})
+
+    async def send_frames(self, peer, frames):
+        while True:
+            await peer.send(await frames.get())
+
+    async def handle(self, peer):
+        frames = asyncio.Queue(maxsize=1)
+        sender = asyncio.create_task(self.send_frames(peer, frames))
+        try:
+            async with self.transfer:
+                self.peers[peer] = frames
+                if self.owner is None:
+                    await self.change_owner(peer)
+                else:
+                    await self.notify(peer, {'type': 'observer'})
+                    await self.notify_viewers()
+            async for message in peer:
+                if isinstance(message, str):
+                    await self.command(peer, message)
+                elif peer is self.owner and len(message) <= 8 * 1024 * 1024:
+                    for other, queue in self.peers.items():
+                        if other is not peer:
+                            if queue.full():
+                                queue.get_nowait()
+                            queue.put_nowait(message)
+        except ConnectionClosed:
+            pass
+        finally:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+            async with self.transfer:
+                self.peers.pop(peer, None)
+                if self.request is not None and self.request[0] is peer:
+                    self.clear_request()
+                    await self.notify(self.owner, {'type': 'clear-request'})
+                if peer is self.owner:
+                    await self.change_owner(None)
+                else:
+                    await self.notify_viewers()
+
+
 class WebSocketProxy:
     """Websocket-to-TCP proxy for websockets 15.x."""
 
-    def __init__(self, listen_host, listen_port, target_host, target_port):
+    def __init__(self, listen_host, listen_port, target_host, target_port, *, allowed_origins=None,
+                 console_control=None, web_port=None):
         self.listen_host = listen_host
         self.listen_port = listen_port
         self.target_host = target_host
         self.target_port = target_port
+        self.allowed_origins = allowed_origins
+        self.console_control = console_control
+        self.web_port = web_port
+        self._session_lock = threading.Lock()
+        self._active_relays = 0
+        self._renewing = False
+
+    def renew_session(self, refresh):
+        """Run the HTTP renewal while no KVM relay is active."""
+        with self._session_lock:
+            if self._active_relays or self._renewing:
+                return False
+            self._renewing = True
+        try:
+            refresh()
+            return True
+        finally:
+            with self._session_lock:
+                self._renewing = False
 
     async def proxy_handler(self, websocket):
+        control = self.console_control
+        if control is not None:
+            request = urllib.parse.urlsplit(websocket.request.path)
+            if request.path == '/console/control':
+                origin = websocket.request.headers.get('Origin')
+                host = urllib.parse.urlsplit('//' + websocket.request.headers['Host']).hostname
+                web_host = f'[{host}]' if host and ':' in host else host
+                if origin not in (f'http://{web_host}:{self.web_port}', f'https://{web_host}:{self.web_port}'):
+                    await websocket.close(1008, 'Console control requires the viewer origin')
+                    return
+                await control.handle(websocket)
+                return
+            token = urllib.parse.parse_qs(request.query).get('controller', [None])[0]
+            if not control.controls(token) or control.relay is not None:
+                await websocket.close(1008, 'Console control is required')
+                return
+        with self._session_lock:
+            renewing = self._renewing
+            if not renewing:
+                self._active_relays += 1
+        if renewing:
+            await websocket.close(1013, "BMC session renewal in progress")
+            return
+        if control is not None:
+            control.relay = websocket
+            control.relay_closed.clear()
+        try:
+            await self._proxy_connection(websocket)
+        finally:
+            with self._session_lock:
+                self._active_relays -= 1
+            if control is not None:
+                control.relay = None
+                control.relay_closed.set()
+
+    async def _proxy_connection(self, websocket):
         """Handle a websocket connection with ATEN-aware VNC handshake.
 
         The ATEN BMC has a very short timeout between sending the auth
@@ -248,6 +448,7 @@ class WebSocketProxy:
             print(f"[PROXY] Failed to connect to target: {e}")
             return
 
+        eat_client_init = False
         # Phase 1: Intercept the VNC handshake to inject ClientInit at the right time
         try:
             # 1. Server sends RFB version (12 bytes)
@@ -307,14 +508,12 @@ class WebSocketProxy:
                     await websocket.send(auth_result + server_init)
                     print(f"[PROXY] Sent auth+ServerInit ({4 + len(server_init)}b) to browser")
 
-                    self._eat_client_init = True
+                    eat_client_init = True
                 else:
                     await websocket.send(auth_result)
                     print(f"[PROXY] Auth failed, closing")
+                    writer.close()
                     return
-            else:
-                # Non-ATEN: let the handshake pass through normally
-                self._eat_client_init = False
 
         except Exception as e:
             print(f"[PROXY] Handshake error: {e}")
@@ -329,17 +528,16 @@ class WebSocketProxy:
         bytes_from_client = 0
 
         async def ws_to_tcp():
-            nonlocal closed_by, bytes_from_client
-            ate_init = False
+            nonlocal closed_by, bytes_from_client, eat_client_init
             try:
                 async for message in websocket:
                     data = message if isinstance(message, bytes) else message.encode('latin-1')
                     # Eat the ClientInit that noVNC sends (we already sent it)
-                    if self._eat_client_init and not ate_init:
+                    if eat_client_init:
                         if len(data) >= 1:
                             print(f"[PROXY] Eating ClientInit byte (0x{data[0]:02x}), remaining: {len(data)-1}b")
                             data = data[1:]
-                            ate_init = True
+                            eat_client_init = False
                             if not data:
                                 continue
                     bytes_from_client += len(data)
@@ -350,8 +548,6 @@ class WebSocketProxy:
             except Exception as e:
                 if not closed_by:
                     closed_by = f"ws->tcp error: {type(e).__name__}: {e}"
-            finally:
-                writer.close()
 
         async def tcp_to_ws():
             nonlocal closed_by, bytes_from_server
@@ -373,11 +569,18 @@ class WebSocketProxy:
                 if not closed_by:
                     closed_by = f"tcp->ws error: {type(e).__name__}: {e}"
 
+        relay_tasks = (asyncio.create_task(ws_to_tcp()), asyncio.create_task(tcp_to_ws()))
         try:
-            await asyncio.gather(ws_to_tcp(), tcp_to_ws())
-        except Exception:
-            pass
+            await asyncio.wait(relay_tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            for task in relay_tasks:
+                task.cancel()
+            await asyncio.gather(*relay_tasks, return_exceptions=True)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
             print(f"[PROXY] Session ended: {closed_by}")
             print(f"[PROXY] Total: server={bytes_from_server}b, client={bytes_from_client}b")
 
@@ -389,6 +592,7 @@ class WebSocketProxy:
                 self.proxy_handler,
                 self.listen_host,
                 self.listen_port,
+                origins=self.allowed_origins,
                 subprotocols=["binary"],
                 max_size=None,
                 compression=None,
@@ -399,6 +603,7 @@ class WebSocketProxy:
                 self.proxy_handler,
                 self.listen_host,
                 self.listen_port,
+                origins=self.allowed_origins,
             )
         print(f"[PROXY] WebSocket proxy listening on ws://{self.listen_host}:{self.listen_port}")
         return server
@@ -417,14 +622,19 @@ class NoVNCHandler(http.server.SimpleHTTPRequestHandler):
 
     bmc_sid = None
     bmc_scheme = 'https'
+    legacy_tls = False
     smb_server = None  # MiniSMBServer instance
     local_ip = None    # Our IP as seen from the BMC network
+    allowed_hosts = None
+    allowed_origins = None
+    proxy = None
+    renew_bmc_session = None
 
     def _bmc_request(self, post_data):
         """Make a POST request to the BMC's ipmi.cgi."""
         try:
             if self.bmc_scheme == 'https':
-                ctx = make_ssl_context()
+                ctx = make_ssl_context(self.legacy_tls)
                 conn = http.client.HTTPSConnection(self.bmc_host, timeout=10, context=ctx)
             else:
                 conn = http.client.HTTPConnection(self.bmc_host, timeout=10)
@@ -444,7 +654,7 @@ class NoVNCHandler(http.server.SimpleHTTPRequestHandler):
         """Make a request to any BMC CGI endpoint."""
         try:
             if self.bmc_scheme == 'https':
-                ctx = make_ssl_context()
+                ctx = make_ssl_context(self.legacy_tls)
                 conn = http.client.HTTPSConnection(self.bmc_host, timeout=10, context=ctx)
             else:
                 conn = http.client.HTTPConnection(self.bmc_host, timeout=10)
@@ -464,17 +674,74 @@ class NoVNCHandler(http.server.SimpleHTTPRequestHandler):
     def _json_response(self, data, status=200):
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
-        self.send_header('Access-Control-Allow-Origin', '*')
+        if self.allowed_hosts is None:
+            self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
         self.wfile.write(json.dumps(data).encode())
 
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.allowed_hosts is None:
+            return True
+        origin = self.headers.get("Origin")
+        if (self.headers.get("Host") not in self.allowed_hosts
+                or (origin is not None and origin not in self.allowed_origins)
+                or self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")):
+            self.send_error(403)
+            return False
+        return True
+
+    def end_headers(self):
+        if self.allowed_hosts is not None:
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def _send_session(self):
+        self._json_response({
+            'host': self.bmc_host,
+            'wsPort': self.ws_port,
+            'session': self.session_info,
+        })
+
+    def _renew_session(self):
+        host = self.headers.get("Host")
+        origin = self.headers.get("Origin")
+        if (self.headers.get_content_type() != "application/json" or not host
+                or (origin is not None and origin not in (f"http://{host}", f"https://{host}"))
+                or self.headers.get("Sec-Fetch-Site") not in (None, "same-origin")):
+            self._json_response({"error": "Session renewal requires a same-origin request."}, 403)
+            return
+
+        if self.renew_bmc_session is None:
+            self._send_session()
+            return
+
+        refreshed = False
+
+        def refresh():
+            nonlocal refreshed
+            session, scheme, sid = self.renew_bmc_session(https_only=self.bmc_scheme == "https")
+            if session and sid:
+                handler = type(self)
+                handler.session_info = session
+                handler.bmc_scheme = scheme
+                handler.bmc_sid = sid
+                self.proxy.target_port = session["vnc_port"]
+                refreshed = True
+
+        if not self.proxy.renew_session(refresh):
+            self._json_response({"error": "A console is still connected. Close it and try again."}, 409)
+        elif not refreshed:
+            self._json_response({"error": "The BMC is unavailable or rejected the login. Try again."}, 503)
+        else:
+            self._send_session()
+
     def do_GET(self):
         if self.path == '/api/session':
-            self._json_response({
-                'host': self.bmc_host,
-                'wsPort': self.ws_port,
-                'session': self.session_info,
-            })
+            if not self._require_controller():
+                return
+            self._send_session()
             return
         elif self.path == '/api/power/status':
             body = self._bmc_request('POWER_INFO.XML=(0,0)')
@@ -515,7 +782,20 @@ class NoVNCHandler(http.server.SimpleHTTPRequestHandler):
             return self.rfile.read(length)
         return b''
 
+    def _require_controller(self):
+        control = self.proxy.console_control if self.proxy is not None else None
+        if control is None or control.controls(self.headers.get('X-Console-Controller')):
+            return True
+        self._json_response({'error': 'Console control is required.'}, 403)
+        return False
+
     def do_POST(self):
+        if self.path.startswith('/api/') and not self._require_controller():
+            return
+        if self.path == "/api/session/renew":
+            self._renew_session()
+            return
+
         if self.path.startswith('/api/power/'):
             action = self.path.split('/api/power/')[1]
             commands = {
@@ -684,9 +964,14 @@ def create_ikvm_html(novnc_dir, ws_port):
             background: #0f3460;
             margin: 0 4px;
         }}
-        #screen {{
+        [hidden] {{ display: none !important; }}
+        #controller_tools, #observer_tools {{ display: contents; }}
+        #control_request, #control_notice {{ padding: 0 8px; }}
+        #observer_image {{ max-width: 100%; max-height: 100%; object-fit: contain; image-rendering: pixelated; }}
+        #screen, #observer_screen {{
             width: 100%;
             flex: 1;
+            min-height: 0;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -726,6 +1011,29 @@ def create_ikvm_html(novnc_dir, ws_port):
         <span class="title">Supermicro iKVM</span>
         <span id="status">Connecting...</span>
         <span id="power_status"></span>
+        <span id="control_notice" role="status"></span>
+        <span id="control_request" hidden>
+            Control requested.
+            <button class="btn" id="allow_control">Allow</button>
+            <button class="btn" id="deny_control">Decline</button>
+        </span>
+        <span id="observer_tools" hidden>
+            <button class="btn" id="request_control">Request control</button>
+            <button class="btn" id="take_control">Take control now</button>
+        </span>
+        <span id="controller_tools" hidden>
+        <button class="btn" id="reconnect" onclick="reconnect()">Reconnect</button>
+        <button class="btn" id="share_view" hidden>Share view</button>
+        <details>
+            <summary>Keyboard</summary>
+            <form id="console_keys">
+                <input name="keys" aria-label="Console text" placeholder="Text to type" autocomplete="off"
+                       spellcheck="false" pattern="[ -~]*" title="Use printable US keyboard characters">
+                <button class="btn" type="submit">Type text</button>
+                <button class="btn" type="button" id="console_backspace">Backspace</button>
+                <button class="btn" type="button" id="console_enter">Send Enter</button>
+            </form>
+        </details>
         <span style="flex:1"></span>
         <button class="btn" onclick="sendCtrlAltDel()">Ctrl+Alt+Del</button>
         <div class="separator"></div>
@@ -736,6 +1044,7 @@ def create_ikvm_html(novnc_dir, ws_port):
         <button class="btn danger" onclick="powerAction('off')" title="Immediate Power Off">Force Off</button>
         <div class="separator"></div>
         <button class="btn" onclick="toggleVmPanel()">Virtual Media</button>
+        </span>
         <button class="btn" onclick="toggleFullscreen()">Fullscreen</button>
     </div>
     <div id="vm_panel" style="display:none; background:#16213e; padding:10px 16px; border-bottom:1px solid #0f3460; color:#e0e0e0; font-size:13px;">
@@ -758,24 +1067,67 @@ def create_ikvm_html(novnc_dir, ws_port):
             </div>
         </details>
     </div>
-    <div id="screen"></div>
+    <div id="screen" hidden></div>
+    <div id="observer_screen" hidden><img id="observer_image" alt="Shared remote console" hidden></div>
 
     <script type="module">
-        import RFB from './core/rfb.js';
+        import RFB from './core/rfb.js?aten-video-recovery=5';
+        import KeyTable from './core/input/keysym.js';
+
+        import {{ enableConsoleSharing }} from './core/console-share.js';
+        import {{ coordinateConsole }} from './core/console-control.js?server=1';
 
         let rfb;
+        let ownsConsole = false;
+        let controllerToken = null;
+        let connecting = null;
+        let reconnectTimer = null;
+        const wsUrl = 'ws://' + window.location.hostname + ':{ws_port}';
+        function controllerFetch(path, options = {{}}) {{
+            const headers = new Headers(options.headers);
+            headers.set('X-Console-Controller', controllerToken ?? '');
+            return fetch(path, {{...options, headers}});
+        }}
+        function getConsoleCanvas() {{
+            return ownsConsole && document.getElementById('status').classList.contains('connected')
+                ? document.querySelector('#screen canvas')
+                : null;
+        }}
+        const stopSharing = enableConsoleSharing(document.getElementById('share_view'), getConsoleCanvas);
+
+        // A focused text field also works in browsers that intercept canvas keys.
+        const consoleKeys = document.getElementById('console_keys');
+        consoleKeys.addEventListener('submit', event => {{
+            event.preventDefault();
+            if (!getConsoleCanvas()) return;
+            const input = consoleKeys.elements.namedItem('keys');
+            for (const character of input.value) {{
+                const shifted = /[A-Z~!@#$%^&*()_+{{}}|:"<>?]/.test(character);
+                if (shifted) rfb.sendKey(KeyTable.XK_Shift_L, 'ShiftLeft', true);
+                rfb.sendKey(character.charCodeAt(0));
+                if (shifted) rfb.sendKey(KeyTable.XK_Shift_L, 'ShiftLeft', false);
+            }}
+            input.value = '';
+        }});
+        document.getElementById('console_backspace').addEventListener('click', () => {{
+            if (getConsoleCanvas()) rfb.sendKey(KeyTable.XK_BackSpace, 'Backspace');
+        }});
+        document.getElementById('console_enter').addEventListener('click', () => {{
+            if (getConsoleCanvas()) rfb.sendKey(KeyTable.XK_Return, 'Enter');
+        }});
 
         // Power status polling
         async function updatePowerStatus() {{
+            if (!ownsConsole) return;
             try {{
                 const resp = await fetch('/api/power/status');
                 const data = await resp.json();
+                if (!ownsConsole) return;
                 const el = document.getElementById('power_status');
                 el.textContent = data.status.toUpperCase();
                 el.className = data.status;
             }} catch(e) {{}}
         }}
-        updatePowerStatus();
         setInterval(updatePowerStatus, 5000);
 
         window.powerAction = async function(action) {{
@@ -790,7 +1142,7 @@ def create_ikvm_html(novnc_dir, ws_port):
                 if (!confirm('Are you sure you want to ' + labels[action] + '?')) return;
             }}
             try {{
-                const resp = await fetch('/api/power/' + action, {{method: 'POST'}});
+                const resp = await controllerFetch('/api/power/' + action, {{method: 'POST'}});
                 const data = await resp.json();
                 console.log('Power action:', data);
                 setTimeout(updatePowerStatus, 2000);
@@ -799,23 +1151,58 @@ def create_ikvm_html(novnc_dir, ws_port):
             }}
         }};
 
-        async function connect() {{
-            const resp = await fetch('/api/session');
-            const info = await resp.json();
-            const session = info.session;
+        async function closeConsole() {{
+            if (!rfb) return;
+            const previous = rfb;
+            await new Promise(resolve => {{
+                previous.addEventListener('disconnect', resolve, {{once: true}});
+                previous.disconnect();
+            }});
+        }}
 
-            if (!session) {{
-                document.getElementById('status').textContent = 'Failed to get session';
-                return;
+        function connect(renew = false) {{
+            if (!ownsConsole || connecting) return;
+            clearTimeout(reconnectTimer);
+            connecting = openSession(renew).finally(() => {{ connecting = null; }});
+        }}
+
+        async function openSession(renew) {{
+            const status = document.getElementById('status');
+            const button = document.getElementById('reconnect');
+            button.disabled = true;
+            status.className = '';
+            status.textContent = renew ? 'Renewing BMC session...' : 'Connecting...';
+            try {{
+                await closeConsole();
+                const response = renew
+                    ? await controllerFetch('/api/session/renew', {{
+                        method: 'POST',
+                        headers: {{'Content-Type': 'application/json'}},
+                    }})
+                    : await controllerFetch('/api/session', {{cache: 'no-store'}});
+                const info = await response.json();
+                if (!response.ok || !info.session) {{
+                    throw new Error(info.error || 'Failed to get the BMC session.');
+                }}
+                if (ownsConsole) openConsole(info);
+            }} catch (error) {{
+                if (ownsConsole) status.textContent = error.message;
+            }} finally {{
+                button.disabled = false;
             }}
+        }}
+        window.reconnect = () => connect(true);
 
+        function openConsole(info) {{
+            const session = info.session;
             document.getElementById('status').textContent =
                 'Connecting to ' + info.host + '...';
 
-            const wsUrl = 'ws://' + window.location.hostname + ':{ws_port}';
+            const relayUrl = new URL(wsUrl);
+            relayUrl.searchParams.set('controller', controllerToken);
             const target = document.getElementById('screen');
 
-            rfb = new RFB(target, wsUrl, {{
+            const connection = new RFB(target, relayUrl.href, {{
                 credentials: {{
                     username: session.username,
                     password: session.password,
@@ -823,29 +1210,49 @@ def create_ikvm_html(novnc_dir, ws_port):
                 wsProtocols: ['binary'],
             }});
 
-            rfb.scaleViewport = true;
-            rfb.resizeSession = false;
+            rfb = connection;
+            connection.scaleViewport = true;
+            connection.resizeSession = false;
+            let connectedSince = null;
 
-            rfb.addEventListener('connect', () => {{
+            connection.addEventListener('connect', () => {{
+                if (!ownsConsole) return;
+                connectedSince = performance.now();
                 const status = document.getElementById('status');
                 status.textContent = 'Connected to ' + info.host;
                 status.className = 'connected';
+                const canvas = getConsoleCanvas();
+                canvas.tabIndex = 0;
+                canvas.setAttribute('aria-label', 'Remote console keyboard');
+                if (document.activeElement === document.body) {{
+                    connection.focus({{preventScroll: true}});
+                }}
             }});
 
-            rfb.addEventListener('disconnect', (e) => {{
+            connection.addEventListener('disconnect', () => {{
+                if (rfb !== connection) return;
+                rfb = null;
                 const status = document.getElementById('status');
-                status.textContent = 'Disconnected' + (e.detail.clean ? '' : ' (error)');
-                status.className = '';
+                if (ownsConsole && !document.getElementById('reconnect').disabled) {{
+                    status.className = '';
+                    if (connectedSince !== null && performance.now() - connectedSince >= 5000) {{
+                        status.textContent = 'Disconnected. Reconnecting…';
+                        reconnectTimer = setTimeout(() => connect(true), 1500);
+                    }} else {{
+                        status.textContent = 'Disconnected. Select Reconnect to try again.';
+                    }}
+                }}
             }});
 
-            rfb.addEventListener('credentialsrequired', (e) => {{
-                rfb.sendCredentials({{
+            connection.addEventListener('credentialsrequired', () => {{
+                connection.sendCredentials({{
                     username: session.username,
                     password: session.password,
                 }});
             }});
 
-            rfb.addEventListener('securityfailure', (e) => {{
+            connection.addEventListener('securityfailure', (e) => {{
+                if (!ownsConsole) return;
                 const status = document.getElementById('status');
                 status.textContent = 'Auth failed: ' + (e.detail.reason || 'unknown');
                 status.className = '';
@@ -890,7 +1297,7 @@ def create_ikvm_html(novnc_dir, ws_port):
         window.vmBrowse = async function() {{
             document.getElementById('vm_status').textContent = 'Opening file picker...';
             try {{
-                const resp = await fetch('/api/vm/browse', {{method: 'POST'}});
+                const resp = await controllerFetch('/api/vm/browse', {{method: 'POST'}});
                 const data = await resp.json();
                 if (data.path) {{
                     document.getElementById('vm_iso').value = data.path;
@@ -911,7 +1318,7 @@ def create_ikvm_html(novnc_dir, ws_port):
             }}
             document.getElementById('vm_status').textContent = 'Starting SMB server & mounting...';
             try {{
-                const resp = await fetch('/api/vm/mount', {{
+                const resp = await controllerFetch('/api/vm/mount', {{
                     method: 'POST',
                     headers: {{'Content-Type': 'application/json'}},
                     body: JSON.stringify({{iso_path: isoPath}})
@@ -942,7 +1349,7 @@ def create_ikvm_html(novnc_dir, ws_port):
             }}
             document.getElementById('vm_status').textContent = 'Mounting from SMB...';
             try {{
-                const resp = await fetch('/api/vm/mount', {{
+                const resp = await controllerFetch('/api/vm/mount', {{
                     method: 'POST',
                     headers: {{'Content-Type': 'application/json'}},
                     body: JSON.stringify({{host, path, user, pwd}})
@@ -957,7 +1364,7 @@ def create_ikvm_html(novnc_dir, ws_port):
 
         window.vmUnmount = async function() {{
             try {{
-                const resp = await fetch('/api/vm/unmount', {{method: 'POST'}});
+                const resp = await controllerFetch('/api/vm/unmount', {{method: 'POST'}});
                 const data = await resp.json();
                 console.log('VM unmount:', data);
                 document.getElementById('vm_status').textContent = 'Unmounting...';
@@ -975,7 +1382,25 @@ def create_ikvm_html(novnc_dir, ws_port):
             }}
         }};
 
-        connect();
+        coordinateConsole(
+            wsUrl,
+            (token, renew) => {{
+                ownsConsole = true;
+                controllerToken = token;
+                connect(renew);
+                void updatePowerStatus();
+            }},
+            async () => {{
+                ownsConsole = false;
+                controllerToken = null;
+                clearTimeout(reconnectTimer);
+                stopSharing();
+                if (rfb) rfb.viewOnly = true;
+                await connecting;
+                await closeConsole();
+            }},
+            getConsoleCanvas,
+        );
     </script>
 </body>
 </html>'''
@@ -1000,10 +1425,16 @@ async def main():
                         help='Skip IPMI web auth, use credentials directly as ATEN session tokens')
     parser.add_argument('--jnlp', type=str, default=None,
                         help='Path to a console-redirection.jnlp file (skip web auth)')
+    parser.add_argument('--https-only', action='store_true',
+                        help='Require an HTTPS login and disable the HTTP fallback')
+    parser.add_argument('--legacy-tls', action='store_true',
+                        help='Allow initial TLS connections to legacy OpenSSL servers')
+    parser.add_argument('--local-browser-only', action='store_true',
+                        help='Only accept browser requests for localhost or 127.0.0.1')
     args = parser.parse_args()
 
     if not HAS_WEBSOCKETS:
-        print("ERROR: 'websockets' package is required. Install with: pip install websockets")
+        print("ERROR: 'websockets' package is required. Install with: python -m pip install -r requirements.txt")
         sys.exit(1)
 
     print(f"=== Supermicro iKVM Web Console ===")
@@ -1011,28 +1442,31 @@ async def main():
 
     session_info = None
     scheme = 'https'
+    sid = None
 
     if args.jnlp:
         # Load session from a JNLP file
         session_info = load_jnlp_file(args.jnlp)
         if session_info:
-            print(f"\n[OK] Loaded from JNLP: user='{session_info['username']}', port={session_info['vnc_port']}")
+            print('[OK] Loaded session from JNLP')
             args.vnc_port = session_info['vnc_port']
             args.bmc_host = session_info['host']
         else:
             print(f"\n[ERROR] Failed to parse JNLP file")
             sys.exit(1)
     elif not args.no_auth:
-        # Step 1: Login to IPMI web interface
-        print(f"\n[1/3] Logging into IPMI web interface...")
-        cookies, body, scheme = ipmi_login(args.bmc_host, args.username, args.password)
+        print("\nConnecting to the BMC...")
+        session_info, scheme, sid = authenticate_bmc(args)
+        if scheme is None:
+            sys.exit("BMC HTTPS login failed")
 
-        # Step 2: Get iKVM session - try even without cookies (IP-based session)
-        print(f"\n[2/3] Retrieving iKVM session...")
-        session_info = get_ikvm_session(args.bmc_host, cookies, scheme)
+        def renew_bmc_session(*, https_only):
+            return authenticate_bmc(args, require_sid=True, https_only=https_only)
+
+        NoVNCHandler.renew_bmc_session = staticmethod(renew_bmc_session)
 
         if session_info:
-            print(f"\n[OK] Session: user='{session_info['username']}', port={session_info['vnc_port']}")
+            print('[OK] iKVM session ready')
             args.vnc_port = session_info['vnc_port']
         else:
             print(f"\n[WARN] Could not get JNLP session. Using direct credentials.")
@@ -1051,8 +1485,7 @@ async def main():
             'vnc_port': args.vnc_port,
         }
 
-    # Step 3: Start servers
-    print(f"\n[3/3] Starting servers...")
+    print("\nStarting viewer servers...")
 
     create_ikvm_html(NOVNC_DIR, args.ws_port)
 
@@ -1060,8 +1493,12 @@ async def main():
     NoVNCHandler.bmc_host = args.bmc_host
     NoVNCHandler.novnc_dir = NOVNC_DIR
     NoVNCHandler.ws_port = args.ws_port
-    NoVNCHandler.bmc_sid = session_info.get('username', '')  # SID = session token
+    NoVNCHandler.bmc_sid = sid or session_info.get('username', '')
     NoVNCHandler.bmc_scheme = scheme
+    NoVNCHandler.legacy_tls = args.legacy_tls
+    if args.local_browser_only:
+        NoVNCHandler.allowed_hosts = {f"{host}:{args.web_port}" for host in ("localhost", "127.0.0.1")}
+        NoVNCHandler.allowed_origins = {f"http://{host}" for host in NoVNCHandler.allowed_hosts}
 
     # Detect our local IP (as reachable from the BMC)
     try:
@@ -1074,12 +1511,15 @@ async def main():
     NoVNCHandler.local_ip = local_ip
     print(f"[NET] Local IP: {local_ip}")
 
+    proxy = WebSocketProxy('0.0.0.0', args.ws_port, args.bmc_host, args.vnc_port,
+                           allowed_origins=NoVNCHandler.allowed_origins,
+                           console_control=ConsoleControl(), web_port=args.web_port)
+    NoVNCHandler.proxy = proxy
     httpd = http.server.HTTPServer(('0.0.0.0', args.web_port), NoVNCHandler)
     http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     http_thread.start()
     print(f"[HTTP] Serving noVNC on http://localhost:{args.web_port}")
 
-    proxy = WebSocketProxy('0.0.0.0', args.ws_port, args.bmc_host, args.vnc_port)
     ws_server = await proxy.start()
 
     print(f"\n{'='*50}")
