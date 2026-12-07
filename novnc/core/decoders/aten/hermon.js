@@ -9,10 +9,12 @@
 import * as Log from '../../util/logging.js';
 
 export default class AtenHermonDecoder {
-    constructor() {
+    constructor(startFrame) {
+        this._startFrame = startFrame;
         this._atenLen = -1;
         this._atenType = -1;
-        this._subrectBuf = null;
+        this._frameWidth = 0;
+        this._frameHeight = 0;
     }
 
     decodeRect(x, y, width, height, sock, display, depth) {
@@ -27,13 +29,15 @@ export default class AtenHermonDecoder {
                 Log.Info("ATEN iKVM screen is probably off");
                 this._atenLen = -1;
                 this._atenType = -1;
+                // Brief no-signal updates can occur between tiles of the same screen.
                 return true;
             }
 
-            // Handle resize
-            if (display.width !== width || display.height !== height) {
-                Log.Debug("ATEN_HERMON resize desktop to " + width + "x" + height);
-                display.resize(width, height);
+            if (this._atenLen > 0 &&
+                (this._frameWidth !== width || this._frameHeight !== height)) {
+                this._frameWidth = width;
+                this._frameHeight = height;
+                this._startFrame(width, height);
             }
         }
 

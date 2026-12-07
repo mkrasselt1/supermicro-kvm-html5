@@ -265,7 +265,12 @@ export default class RFB extends EventTargetMixin {
 
         // ATEN iKVM decoders
         this._decoders[encodings.encodingAtenAST2100] = new AtenAst2100DecoderWrapper();
-        this._decoders[encodings.encodingAtenHermon] = new AtenHermonDecoder();
+        this._atenHermonNeedsFullFrame = false;
+        this._decoders[encodings.encodingAtenHermon] = new AtenHermonDecoder((width, height) => {
+            this._resize(width, height);
+            this._display.fillRect(0, 0, width, height, [0, 0, 0]);
+            this._atenHermonNeedsFullFrame = true;
+        });
         // encodingAtenHermon also handles encoding 0x00 from ATEN (which lies about encoding)
         this._decoders[0] = this._decoders[encodings.encodingRaw]; // keep raw as default for 0
 
@@ -2743,8 +2748,9 @@ export default class RFB extends EventTargetMixin {
             case 0:  // FramebufferUpdate
                 ret = this._framebufferUpdate();
                 if (ret && !this._enabledContinuousUpdates) {
-                    RFB.messages.fbUpdateRequest(this._sock, true, 0, 0,
-                                                 this._fbWidth, this._fbHeight);
+                    RFB.messages.fbUpdateRequest(this._sock, !this._atenHermonNeedsFullFrame,
+                                                 0, 0, this._fbWidth, this._fbHeight);
+                    this._atenHermonNeedsFullFrame = false;
                 }
                 return ret;
 
