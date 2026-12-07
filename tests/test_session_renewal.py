@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest.mock import Mock
 
-from server import NoVNCHandler, WebSocketProxy
+from server import ConsoleControl, NoVNCHandler, WebSocketProxy
 
 
 class SessionRenewalTests(unittest.TestCase):
@@ -102,3 +102,14 @@ class SessionRenewalTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload["session"], self.previous)
         self.refresh.assert_not_called()
+
+    def test_only_controller_can_read_or_renew_the_session(self):
+        self.handler.proxy.console_control = ConsoleControl()
+        self.handler.proxy.console_control.token = 'current-controller'
+        self.assertEqual(self.request('GET', '/api/session')[0], 403)
+        self.assertEqual(self.renew()[0], 403)
+        self.assertEqual(self.request('POST', '/api/power/reset')[0], 403)
+        self.refresh.assert_not_called()
+
+        headers = {'X-Console-Controller': 'current-controller'}
+        self.assertEqual(self.request('GET', '/api/session', headers)[1]['session'], self.previous)

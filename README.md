@@ -108,12 +108,12 @@ Standard noVNC doesn't support the ATEN iKVM protocol. This project adds:
 
 ## Shared view and control handoff
 
-Open the console at the same URL in a second tab in the same browser profile.
-The second tab starts read-only while the first tab holds control. Use
+Open the console at the same URL in another tab or browser. The viewer server
+assigns one controller, and additional viewers start read-only. Use
 **Request control** to give the controlling tab 30 seconds to approve or
 decline. Unanswered requests expire. Use **Take control now** to transfer
-control without approval. The old tab becomes read-only and closes its KVM
-connection before the new controller connects.
+control without approval. The server closes the old KVM connection before
+granting control to the new browser.
 
 Select **Share view** from the console to open a read-only tab in the same
 browser profile. Leave the controlling tab open. Only that tab connects to the
