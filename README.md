@@ -14,11 +14,14 @@ HTML5 replacement for Supermicro's legacy Java-based iKVM remote console. Full r
 
 ## Tested Hardware
 
-> **This has been developed and tested on a single board. It may or may not work on yours.**
+> Compatibility can vary by BMC firmware. The table records the functions verified on each board.
 
 | Board | BMC Chip | Firmware | Status |
 |-------|----------|----------|--------|
 | **Supermicro X9SCL/X9SCM** | Nuvoton WPCM450 | ATEN 2016-11-10 (v0352) | Working |
+| **Supermicro X9SRL-F** | ATEN/Hermon | Exact revision unrecorded. TLS 1.0 observed. | Live 1024×768 video and keyboard verified. Virtual media untested. |
+
+For the tested X9SRL-F, start the viewer with `--legacy-tls --https-only`. The legacy TLS option applies to the viewer's HTTPS connection to the BMC.
 
 The ATEN iKVM protocol is used across many Supermicro generations (X7 through X11), so there's a reasonable chance this works on similar boards. However, the protocol has quirks that vary between firmware versions.
 
@@ -35,9 +38,9 @@ The ATEN iKVM protocol is used across many Supermicro generations (X7 through X1
 ### Install & Run
 
 ```bash
-git clone https://github.com/youruser/supermicro-kvm-html5.git
+git clone https://github.com/mkrasselt1/supermicro-kvm-html5.git
 cd supermicro-kvm-html5
-pip install websockets
+python -m pip install -r requirements.txt
 
 python server.py --bmc-host 192.0.2.11 --username ADMIN --password YOUR_PASSWORD
 ```
@@ -103,6 +106,20 @@ Standard noVNC doesn't support the ATEN iKVM protocol. This project adds:
 - **HID keycodes** — ATEN uses USB HID codes instead of X11 keysyms
 - **Custom message types** — Keepalive, session, video info messages that conflict with standard VNC message types
 
+## Shared view and control handoff
+
+Open the console at the same URL in a second tab in the same browser profile.
+The second tab starts read-only while the first tab holds control. Use
+**Request control** to give the controlling tab 30 seconds to approve or
+decline. Unanswered requests expire. Use **Take control now** to transfer
+control without approval. The old tab becomes read-only and closes its KVM
+connection before the new controller connects.
+
+Select **Share view** from the console to open a read-only tab in the same
+browser profile. Leave the controlling tab open. Only that tab connects to the
+BMC and sends input. Select **Stop sharing** there to end the shared view.
+The shared view stays in the same browser profile on the same device.
+
 ## Virtual Media
 
 Mount ISO images as a virtual CD-ROM visible to the server:
@@ -134,7 +151,7 @@ Options:
 ## Known Issues & Limitations
 
 - The BMC only allows one KVM session at a time
-- Session tokens expire — if disconnected, restart the server
+- If the link drops or the session expires, wait for the BMC to become reachable, then select **Reconnect**. The viewer can renew sessions opened with a BMC username and password. If you started with a JNLP file, an expired ticket requires a fresh file.
 - The ATEN video decoder may produce visual artifacts in some screen modes
 - Virtual media requires SMBv1 (the BMC's client is old)
 - Port 445 may be blocked by Windows' own SMB server (falls back to 10445)
@@ -145,7 +162,7 @@ This started as a weekend project to replace a broken Java applet. There's plent
 
 - **Test on more boards** — Report success/failure with your hardware
 - **Video quality** — The AST2100 decoder could be optimized
-- **Auto-reconnect** — Handle session timeouts gracefully
+- **Auto-reconnect** — Retry transient disconnects with backoff
 - **Direct ISO streaming** — Use the port 623 protocol instead of SMB
 - **TLS support** — Some newer BMCs require TLS-wrapped VNC
 
