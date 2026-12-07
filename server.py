@@ -799,7 +799,11 @@ def create_ikvm_html(novnc_dir, ws_port):
             background: #0f3460;
             margin: 0 4px;
         }}
-        #screen {{
+        [hidden] {{ display: none !important; }}
+        #controller_tools, #observer_tools {{ display: contents; }}
+        #control_request, #control_notice {{ padding: 0 8px; }}
+        #observer_image {{ max-width: 100%; max-height: 100%; object-fit: contain; image-rendering: pixelated; }}
+        #screen, #observer_screen {{
             width: 100%;
             flex: 1;
             display: flex;
@@ -841,6 +845,17 @@ def create_ikvm_html(novnc_dir, ws_port):
         <span class="title">Supermicro iKVM</span>
         <span id="status">Connecting...</span>
         <span id="power_status"></span>
+        <span id="control_notice" role="status"></span>
+        <span id="control_request" hidden>
+            Control requested.
+            <button class="btn" id="allow_control">Allow</button>
+            <button class="btn" id="deny_control">Decline</button>
+        </span>
+        <span id="observer_tools" hidden>
+            <button class="btn" id="request_control">Request control</button>
+            <button class="btn" id="take_control">Take control now</button>
+        </span>
+        <span id="controller_tools" hidden>
         <button class="btn" id="reconnect" onclick="reconnect()">Reconnect</button>
         <button class="btn" id="share_view" hidden>Share view</button>
         <span style="flex:1"></span>
@@ -853,6 +868,7 @@ def create_ikvm_html(novnc_dir, ws_port):
         <button class="btn danger" onclick="powerAction('off')" title="Immediate Power Off">Force Off</button>
         <div class="separator"></div>
         <button class="btn" onclick="toggleVmPanel()">Virtual Media</button>
+        </span>
         <button class="btn" onclick="toggleFullscreen()">Fullscreen</button>
     </div>
     <div id="vm_panel" style="display:none; background:#16213e; padding:10px 16px; border-bottom:1px solid #0f3460; color:#e0e0e0; font-size:13px;">
@@ -875,31 +891,37 @@ def create_ikvm_html(novnc_dir, ws_port):
             </div>
         </details>
     </div>
-    <div id="screen"></div>
+    <div id="screen" hidden></div>
+    <div id="observer_screen" hidden><img id="observer_image" alt="Shared remote console" hidden></div>
 
     <script type="module">
         import RFB from './core/rfb.js';
 
         import {{ enableConsoleSharing }} from './core/console-share.js';
+        import {{ coordinateConsole }} from './core/console-control.js';
 
         let rfb;
-        const shareButton = document.getElementById('share_view');
-        enableConsoleSharing(shareButton, () =>
-            document.getElementById('status').classList.contains('connected')
+        let ownsConsole = false;
+        let connecting = null;
+        function getConsoleCanvas() {{
+            return ownsConsole && document.getElementById('status').classList.contains('connected')
                 ? document.querySelector('#screen canvas')
-                : null);
+                : null;
+        }}
+        const stopSharing = enableConsoleSharing(document.getElementById('share_view'), getConsoleCanvas);
 
         // Power status polling
         async function updatePowerStatus() {{
+            if (!ownsConsole) return;
             try {{
                 const resp = await fetch('/api/power/status');
                 const data = await resp.json();
+                if (!ownsConsole) return;
                 const el = document.getElementById('power_status');
                 el.textContent = data.status.toUpperCase();
                 el.className = data.status;
             }} catch(e) {{}}
         }}
-        updatePowerStatus();
         setInterval(updatePowerStatus, 5000);
 
         window.powerAction = async function(action) {{
@@ -923,20 +945,28 @@ def create_ikvm_html(novnc_dir, ws_port):
             }}
         }};
 
-        async function connect(renew = false) {{
+        async function closeConsole() {{
+            if (!rfb) return;
+            const previous = rfb;
+            await new Promise(resolve => {{
+                previous.addEventListener('disconnect', resolve, {{once: true}});
+                previous.disconnect();
+            }});
+        }}
+
+        function connect(renew = false) {{
+            if (!ownsConsole || connecting) return;
+            connecting = openSession(renew).finally(() => {{ connecting = null; }});
+        }}
+
+        async function openSession(renew) {{
             const status = document.getElementById('status');
             const button = document.getElementById('reconnect');
             button.disabled = true;
             status.className = '';
             status.textContent = renew ? 'Renewing BMC session...' : 'Connecting...';
             try {{
-                if (rfb) {{
-                    const previous = rfb;
-                    await new Promise(resolve => {{
-                        previous.addEventListener('disconnect', resolve, {{once: true}});
-                        previous.disconnect();
-                    }});
-                }}
+                await closeConsole();
                 const response = renew
                     ? await fetch('/api/session/renew', {{
                         method: 'POST',
@@ -947,9 +977,9 @@ def create_ikvm_html(novnc_dir, ws_port):
                 if (!response.ok || !info.session) {{
                     throw new Error(info.error || 'Failed to get the BMC session.');
                 }}
-                openConsole(info);
+                if (ownsConsole) openConsole(info);
             }} catch (error) {{
-                status.textContent = error.message;
+                if (ownsConsole) status.textContent = error.message;
             }} finally {{
                 button.disabled = false;
             }}
@@ -977,6 +1007,7 @@ def create_ikvm_html(novnc_dir, ws_port):
             connection.resizeSession = false;
 
             connection.addEventListener('connect', () => {{
+                if (!ownsConsole) return;
                 const status = document.getElementById('status');
                 status.textContent = 'Connected to ' + info.host;
                 status.className = 'connected';
@@ -986,7 +1017,7 @@ def create_ikvm_html(novnc_dir, ws_port):
                 if (rfb !== connection) return;
                 rfb = null;
                 const status = document.getElementById('status');
-                if (!document.getElementById('reconnect').disabled) {{
+                if (ownsConsole && !document.getElementById('reconnect').disabled) {{
                     status.textContent = 'Disconnected. Select Reconnect to try again.';
                     status.className = '';
                 }}
@@ -1000,6 +1031,7 @@ def create_ikvm_html(novnc_dir, ws_port):
             }});
 
             connection.addEventListener('securityfailure', (e) => {{
+                if (!ownsConsole) return;
                 const status = document.getElementById('status');
                 status.textContent = 'Auth failed: ' + (e.detail.reason || 'unknown');
                 status.className = '';
@@ -1129,7 +1161,21 @@ def create_ikvm_html(novnc_dir, ws_port):
             }}
         }};
 
-        connect();
+        coordinateConsole(
+            renew => {{
+                ownsConsole = true;
+                connect(renew);
+                void updatePowerStatus();
+            }},
+            async () => {{
+                ownsConsole = false;
+                stopSharing();
+                if (rfb) rfb.viewOnly = true;
+                await connecting;
+                await closeConsole();
+            }},
+            getConsoleCanvas,
+        );
     </script>
 </body>
 </html>'''

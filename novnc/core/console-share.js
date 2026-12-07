@@ -1,13 +1,47 @@
 const channelPrefix = "supermicro-console:";
 
+export function publishConsoleFrames(channel, getCanvas, shouldPublish = () => true) {
+    let running = true;
+    let encoding = false;
+    const timer = setInterval(() => {
+        if (!shouldPublish()) return;
+        const canvas = getCanvas();
+        if (!canvas) {
+            channel.postMessage({ type: "waiting" });
+        } else if (!encoding) {
+            encoding = true;
+            canvas.toBlob(image => {
+                encoding = false;
+                if (running && image) channel.postMessage({ type: "frame", image });
+            });
+        }
+    }, 500);
+
+    return () => {
+        running = false;
+        clearInterval(timer);
+    };
+}
+
+export function displayConsoleFrames(screen) {
+    let frameUrl = null;
+    return image => {
+        if (frameUrl) URL.revokeObjectURL(frameUrl);
+        frameUrl = image ? URL.createObjectURL(image) : null;
+        screen.hidden = !frameUrl;
+        if (frameUrl) screen.src = frameUrl;
+        else screen.removeAttribute("src");
+    };
+}
+
 export function enableConsoleSharing(button, getCanvas) {
-    if (typeof BroadcastChannel !== "function") return;
+    if (typeof BroadcastChannel !== "function") return () => {};
 
     let sharing = null;
 
     function stop() {
         if (!sharing) return;
-        clearInterval(sharing.timer);
+        sharing.stopFrames();
         sharing.channel.postMessage({ type: "ended" });
         sharing.channel.close();
         sharing = null;
@@ -27,28 +61,13 @@ export function enableConsoleSharing(button, getCanvas) {
         view.hash = key;
 
         const channel = new BroadcastChannel(channelPrefix + key);
-        let encoding = false;
-        const timer = setInterval(() => {
-            const canvas = getCanvas();
-            if (!canvas) {
-                channel.postMessage({ type: "waiting" });
-            } else if (!encoding) {
-                encoding = true;
-                canvas.toBlob(image => {
-                    encoding = false;
-                    if (image && sharing?.channel === channel) {
-                        channel.postMessage({ type: "frame", image });
-                    }
-                });
-            }
-        }, 500);
-
-        sharing = { channel, timer };
+        sharing = { channel, stopFrames: publishConsoleFrames(channel, getCanvas) };
         button.textContent = "Stop sharing";
         window.open(view, "_blank", "noopener,noreferrer");
     });
 
     window.addEventListener("pagehide", stop);
+    return stop;
 }
 
 export function watchConsole(status, screen) {
@@ -59,33 +78,24 @@ export function watchConsole(status, screen) {
     }
 
     const channel = new BroadcastChannel(channelPrefix + key);
-    let frameUrl = null;
-    function clearFrame() {
-        if (frameUrl) URL.revokeObjectURL(frameUrl);
-        frameUrl = null;
-        screen.hidden = true;
-        screen.removeAttribute("src");
-    }
+    const display = displayConsoleFrames(screen);
 
     channel.onmessage = ({ data }) => {
         if (data?.type === "frame" && data.image instanceof Blob) {
-            if (frameUrl) URL.revokeObjectURL(frameUrl);
-            frameUrl = URL.createObjectURL(data.image);
-            screen.src = frameUrl;
-            screen.hidden = false;
+            display(data.image);
             status.textContent = "Live · Read only";
         } else if (data?.type === "waiting") {
-            clearFrame();
+            display(null);
             status.textContent = "Waiting for the console to connect…";
         } else if (data?.type === "ended") {
-            clearFrame();
+            display(null);
             status.textContent = "Sharing ended.";
             channel.close();
         }
     };
 
     window.addEventListener("pagehide", () => {
-        clearFrame();
+        display(null);
         channel.close();
     });
 }
