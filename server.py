@@ -809,6 +809,7 @@ def create_ikvm_html(novnc_dir, ws_port):
         #screen, #observer_screen {{
             width: 100%;
             flex: 1;
+            min-height: 0;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -861,6 +862,16 @@ def create_ikvm_html(novnc_dir, ws_port):
         <span id="controller_tools" hidden>
         <button class="btn" id="reconnect" onclick="reconnect()">Reconnect</button>
         <button class="btn" id="share_view" hidden>Share view</button>
+        <details>
+            <summary>Keyboard</summary>
+            <form id="console_keys">
+                <input name="keys" aria-label="Console text" placeholder="Text to type" autocomplete="off"
+                       spellcheck="false" pattern="[ -~]*" title="Use printable US keyboard characters">
+                <button class="btn" type="submit">Type text</button>
+                <button class="btn" type="button" id="console_backspace">Backspace</button>
+                <button class="btn" type="button" id="console_enter">Send Enter</button>
+            </form>
+        </details>
         <span style="flex:1"></span>
         <button class="btn" onclick="sendCtrlAltDel()">Ctrl+Alt+Del</button>
         <div class="separator"></div>
@@ -898,7 +909,8 @@ def create_ikvm_html(novnc_dir, ws_port):
     <div id="observer_screen" hidden><img id="observer_image" alt="Shared remote console" hidden></div>
 
     <script type="module">
-        import RFB from './core/rfb.js?aten-video-recovery=1';
+        import RFB from './core/rfb.js?aten-video-recovery=4';
+        import KeyTable from './core/input/keysym.js';
 
         import {{ enableConsoleSharing }} from './core/console-share.js';
         import {{ coordinateConsole }} from './core/console-control.js';
@@ -912,6 +924,27 @@ def create_ikvm_html(novnc_dir, ws_port):
                 : null;
         }}
         const stopSharing = enableConsoleSharing(document.getElementById('share_view'), getConsoleCanvas);
+
+        // A focused text field also works in browsers that intercept canvas keys.
+        const consoleKeys = document.getElementById('console_keys');
+        consoleKeys.addEventListener('submit', event => {{
+            event.preventDefault();
+            if (!getConsoleCanvas()) return;
+            const input = consoleKeys.elements.namedItem('keys');
+            for (const character of input.value) {{
+                const shifted = /[A-Z~!@#$%^&*()_+{{}}|:"<>?]/.test(character);
+                if (shifted) rfb.sendKey(KeyTable.XK_Shift_L, 'ShiftLeft', true);
+                rfb.sendKey(character.charCodeAt(0));
+                if (shifted) rfb.sendKey(KeyTable.XK_Shift_L, 'ShiftLeft', false);
+            }}
+            input.value = '';
+        }});
+        document.getElementById('console_backspace').addEventListener('click', () => {{
+            if (getConsoleCanvas()) rfb.sendKey(KeyTable.XK_BackSpace, 'Backspace');
+        }});
+        document.getElementById('console_enter').addEventListener('click', () => {{
+            if (getConsoleCanvas()) rfb.sendKey(KeyTable.XK_Return, 'Enter');
+        }});
 
         // Power status polling
         async function updatePowerStatus() {{
@@ -1014,6 +1047,12 @@ def create_ikvm_html(novnc_dir, ws_port):
                 const status = document.getElementById('status');
                 status.textContent = 'Connected to ' + info.host;
                 status.className = 'connected';
+                const canvas = getConsoleCanvas();
+                canvas.tabIndex = 0;
+                canvas.setAttribute('aria-label', 'Remote console keyboard');
+                if (document.activeElement === document.body) {{
+                    connection.focus({{preventScroll: true}});
+                }}
             }});
 
             connection.addEventListener('disconnect', () => {{
