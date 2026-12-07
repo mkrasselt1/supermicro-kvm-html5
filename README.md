@@ -57,6 +57,27 @@ chmod +x start.sh
 ./start.sh 192.0.2.11 ADMIN YOUR_PASSWORD
 ```
 
+### Docker Compose on OrbStack
+
+From this checkout, using the OrbStack Docker context:
+
+~~~sh
+docker --context orbstack compose build
+docker --context orbstack compose run --rm --service-ports viewer
+~~~
+
+Enter the BMC address and credentials at the terminal prompts. Set the optional
+BMC_HOST environment variable to skip the address prompt. The password does
+not echo, and Compose does not store it. Open <http://127.0.0.1:8080/> after the
+viewer starts. Keep the terminal open while using the viewer and press Ctrl+C
+to stop it.
+
+Compose publishes the web UI and WebSocket proxy on this Mac's loopback address.
+The container uses HTTPS with legacy TLS compatibility for the BMC connection
+and accepts the BMC's self-signed certificate. Use a trusted management network.
+This layout covers the remote console. The optional local ISO sharing service
+requires a separate SMB path that the BMC can reach.
+
 ## How It Works
 
 ```
