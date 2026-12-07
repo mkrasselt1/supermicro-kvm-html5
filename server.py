@@ -248,6 +248,7 @@ class WebSocketProxy:
             print(f"[PROXY] Failed to connect to target: {e}")
             return
 
+        eat_client_init = False
         # Phase 1: Intercept the VNC handshake to inject ClientInit at the right time
         try:
             # 1. Server sends RFB version (12 bytes)
@@ -307,14 +308,12 @@ class WebSocketProxy:
                     await websocket.send(auth_result + server_init)
                     print(f"[PROXY] Sent auth+ServerInit ({4 + len(server_init)}b) to browser")
 
-                    self._eat_client_init = True
+                    eat_client_init = True
                 else:
                     await websocket.send(auth_result)
                     print(f"[PROXY] Auth failed, closing")
+                    writer.close()
                     return
-            else:
-                # Non-ATEN: let the handshake pass through normally
-                self._eat_client_init = False
 
         except Exception as e:
             print(f"[PROXY] Handshake error: {e}")
@@ -329,17 +328,16 @@ class WebSocketProxy:
         bytes_from_client = 0
 
         async def ws_to_tcp():
-            nonlocal closed_by, bytes_from_client
-            ate_init = False
+            nonlocal closed_by, bytes_from_client, eat_client_init
             try:
                 async for message in websocket:
                     data = message if isinstance(message, bytes) else message.encode('latin-1')
                     # Eat the ClientInit that noVNC sends (we already sent it)
-                    if self._eat_client_init and not ate_init:
+                    if eat_client_init:
                         if len(data) >= 1:
                             print(f"[PROXY] Eating ClientInit byte (0x{data[0]:02x}), remaining: {len(data)-1}b")
                             data = data[1:]
-                            ate_init = True
+                            eat_client_init = False
                             if not data:
                                 continue
                     bytes_from_client += len(data)
@@ -350,8 +348,6 @@ class WebSocketProxy:
             except Exception as e:
                 if not closed_by:
                     closed_by = f"ws->tcp error: {type(e).__name__}: {e}"
-            finally:
-                writer.close()
 
         async def tcp_to_ws():
             nonlocal closed_by, bytes_from_server
@@ -373,11 +369,18 @@ class WebSocketProxy:
                 if not closed_by:
                     closed_by = f"tcp->ws error: {type(e).__name__}: {e}"
 
+        relay_tasks = (asyncio.create_task(ws_to_tcp()), asyncio.create_task(tcp_to_ws()))
         try:
-            await asyncio.gather(ws_to_tcp(), tcp_to_ws())
-        except Exception:
-            pass
+            await asyncio.wait(relay_tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            for task in relay_tasks:
+                task.cancel()
+            await asyncio.gather(*relay_tasks, return_exceptions=True)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
             print(f"[PROXY] Session ended: {closed_by}")
             print(f"[PROXY] Total: server={bytes_from_server}b, client={bytes_from_client}b")
 
