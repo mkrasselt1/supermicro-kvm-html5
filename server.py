@@ -1003,7 +1003,7 @@ async def main():
     args = parser.parse_args()
 
     if not HAS_WEBSOCKETS:
-        print("ERROR: 'websockets' package is required. Install with: pip install websockets")
+        print("ERROR: 'websockets' package is required. Install with: python -m pip install -r requirements.txt")
         sys.exit(1)
 
     print(f"=== Supermicro iKVM Web Console ===")

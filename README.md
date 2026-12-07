@@ -35,9 +35,9 @@ The ATEN iKVM protocol is used across many Supermicro generations (X7 through X1
 ### Install & Run
 
 ```bash
-git clone https://github.com/youruser/supermicro-kvm-html5.git
+git clone https://github.com/mkrasselt1/supermicro-kvm-html5.git
 cd supermicro-kvm-html5
-pip install websockets
+python -m pip install -r requirements.txt
 
 python server.py --bmc-host 192.0.2.11 --username ADMIN --password YOUR_PASSWORD
 ```
