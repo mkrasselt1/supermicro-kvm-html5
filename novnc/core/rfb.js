@@ -137,8 +137,10 @@ export default class RFB extends EventTargetMixin {
         this._rfbTightVNC = false;
         this._rfbAtenIKVM = false;
         this._atenNoSignal = true;
+        this._atenHasVideoSize = false;
         this._atenFramePoll = null;
         this._atenKeepAlive = null;
+        this._atenInputRefresh = null;
         this._rfbVeNCryptState = 0;
         this._rfbXvpVer = 0;
 
@@ -270,6 +272,7 @@ export default class RFB extends EventTargetMixin {
         this._decoders[encodings.encodingAtenAST2100] = new AtenAst2100DecoderWrapper();
         this._atenHermonNeedsFullFrame = false;
         this._decoders[encodings.encodingAtenHermon] = new AtenHermonDecoder((width, height) => {
+            this._atenHasVideoSize = true;
             this._resize(width, height);
             this._display.fillRect(0, 0, width, height, [0, 0, 0]);
             this._atenHermonNeedsFullFrame = true;
@@ -501,6 +504,14 @@ export default class RFB extends EventTargetMixin {
             const hid = XK2HID[keysym];
             if (hid !== undefined) {
                 RFB.messages.atenKeyEvent(this._sock, hid, down);
+                if (this._atenInputRefresh === null) {
+                    // Some ATEN sessions return stale or empty incremental frames
+                    // after input. Coalesce keystrokes into a full-frame refresh.
+                    this._atenInputRefresh = setTimeout(() => {
+                        this._atenInputRefresh = null;
+                        this._requestAtenFrame(false);
+                    }, 300);
+                }
             }
             return;
         }
@@ -671,6 +682,7 @@ export default class RFB extends EventTargetMixin {
         clearTimeout(this._mouseMoveTimer);
         clearTimeout(this._atenFramePoll);
         clearInterval(this._atenKeepAlive);
+        clearTimeout(this._atenInputRefresh);
         Log.Debug("<< RFB.disconnect");
     }
 
@@ -2717,8 +2729,10 @@ export default class RFB extends EventTargetMixin {
     }
 
     _requestAtenFrame(incremental) {
-        const width = this._atenNoSignal ? 639 : this._fbWidth;
-        const height = this._atenNoSignal ? 479 : this._fbHeight;
+        // Keep requesting the known mode through transient no-signal replies.
+        const probe = this._atenNoSignal && !this._atenHasVideoSize;
+        const width = probe ? 639 : this._fbWidth;
+        const height = probe ? 479 : this._fbHeight;
         RFB.messages.fbUpdateRequest(this._sock, incremental, 0, 0, width, height);
     }
 
