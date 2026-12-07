@@ -842,6 +842,7 @@ def create_ikvm_html(novnc_dir, ws_port):
         <span id="status">Connecting...</span>
         <span id="power_status"></span>
         <button class="btn" id="reconnect" onclick="reconnect()">Reconnect</button>
+        <button class="btn" id="share_view" hidden>Share view</button>
         <span style="flex:1"></span>
         <button class="btn" onclick="sendCtrlAltDel()">Ctrl+Alt+Del</button>
         <div class="separator"></div>
@@ -879,7 +880,14 @@ def create_ikvm_html(novnc_dir, ws_port):
     <script type="module">
         import RFB from './core/rfb.js';
 
+        import {{ enableConsoleSharing }} from './core/console-share.js';
+
         let rfb;
+        const shareButton = document.getElementById('share_view');
+        enableConsoleSharing(shareButton, () =>
+            document.getElementById('status').classList.contains('connected')
+                ? document.querySelector('#screen canvas')
+                : null);
 
         // Power status polling
         async function updatePowerStatus() {{
