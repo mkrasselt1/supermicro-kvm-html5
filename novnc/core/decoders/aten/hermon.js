@@ -23,9 +23,9 @@ export default class AtenHermonDecoder {
             this._atenLen = sock.rQshift32();
 
             // Screen off detection: dimensions are -640, -480 as uint16
-            if (width === 64896 && height === 65056) {
+            if (width === 64896 && height === 65056 && this._atenLen === 0) {
                 Log.Info("ATEN iKVM screen is probably off");
-                this._atenLen = 0;
+                this._atenLen = -1;
                 this._atenType = -1;
                 return true;
             }
