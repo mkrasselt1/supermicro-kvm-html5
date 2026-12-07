@@ -10,7 +10,7 @@ if "%BMC_HOST%"=="" set BMC_HOST=192.0.2.11
 if "%USERNAME%"=="" set USERNAME=ADMIN
 if "%PASSWORD%"=="" set PASSWORD=ADMIN
 
-pip install -q websockets 2>nul
+python -m pip install -q -r "%~dp0requirements.txt" || exit /b 1
 
 echo Starting Supermicro iKVM Web Console...
 echo BMC: %BMC_HOST%  User: %USERNAME%

@@ -1,0 +1,10 @@
+services:
+  viewer:
+    build: .
+    image: supermicro-kvm-html5:local
+    command: ["--bmc-host", "${BMC_HOST:-}"]
+    stdin_open: true
+    tty: true
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:6080:6080"

@@ -9,7 +9,7 @@ PASSWORD="${3:-ADMIN}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # Install dependencies if needed
-pip install -q websockets 2>/dev/null || pip3 install -q websockets 2>/dev/null
+python3 -m pip install -q -r "$SCRIPT_DIR/requirements.txt" || exit $?
 
 echo "Starting Supermicro iKVM Web Console..."
 echo "BMC: $BMC_HOST  User: $USERNAME"
