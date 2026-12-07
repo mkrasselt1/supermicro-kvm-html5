@@ -227,11 +227,12 @@ def get_ikvm_session(bmc_host, cookies, scheme='http', *, legacy_tls=False):
 class WebSocketProxy:
     """Websocket-to-TCP proxy for websockets 15.x."""
 
-    def __init__(self, listen_host, listen_port, target_host, target_port):
+    def __init__(self, listen_host, listen_port, target_host, target_port, *, allowed_origins=None):
         self.listen_host = listen_host
         self.listen_port = listen_port
         self.target_host = target_host
         self.target_port = target_port
+        self.allowed_origins = allowed_origins
 
     async def proxy_handler(self, websocket):
         """Handle a websocket connection with ATEN-aware VNC handshake.
@@ -392,6 +393,7 @@ class WebSocketProxy:
                 self.proxy_handler,
                 self.listen_host,
                 self.listen_port,
+                origins=self.allowed_origins,
                 subprotocols=["binary"],
                 max_size=None,
                 compression=None,
@@ -402,6 +404,7 @@ class WebSocketProxy:
                 self.proxy_handler,
                 self.listen_host,
                 self.listen_port,
+                origins=self.allowed_origins,
             )
         print(f"[PROXY] WebSocket proxy listening on ws://{self.listen_host}:{self.listen_port}")
         return server
@@ -423,6 +426,8 @@ class NoVNCHandler(http.server.SimpleHTTPRequestHandler):
     legacy_tls = False
     smb_server = None  # MiniSMBServer instance
     local_ip = None    # Our IP as seen from the BMC network
+    allowed_hosts = None
+    allowed_origins = None
 
     def _bmc_request(self, post_data):
         """Make a POST request to the BMC's ipmi.cgi."""
@@ -468,9 +473,28 @@ class NoVNCHandler(http.server.SimpleHTTPRequestHandler):
     def _json_response(self, data, status=200):
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
-        self.send_header('Access-Control-Allow-Origin', '*')
+        if self.allowed_hosts is None:
+            self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
         self.wfile.write(json.dumps(data).encode())
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.allowed_hosts is None:
+            return True
+        origin = self.headers.get("Origin")
+        if (self.headers.get("Host") not in self.allowed_hosts
+                or (origin is not None and origin not in self.allowed_origins)
+                or self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site")):
+            self.send_error(403)
+            return False
+        return True
+
+    def end_headers(self):
+        if self.allowed_hosts is not None:
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
 
     def do_GET(self):
         if self.path == '/api/session':
@@ -1008,6 +1032,8 @@ async def main():
                         help='Require an HTTPS login and disable the HTTP fallback')
     parser.add_argument('--legacy-tls', action='store_true',
                         help='Allow initial TLS connections to legacy OpenSSL servers')
+    parser.add_argument('--local-browser-only', action='store_true',
+                        help='Only accept browser requests for localhost or 127.0.0.1')
     args = parser.parse_args()
 
     if not HAS_WEBSOCKETS:
@@ -1076,6 +1102,9 @@ async def main():
     NoVNCHandler.bmc_sid = session_info.get('username', '')  # SID = session token
     NoVNCHandler.bmc_scheme = scheme
     NoVNCHandler.legacy_tls = args.legacy_tls
+    if args.local_browser_only:
+        NoVNCHandler.allowed_hosts = {f"{host}:{args.web_port}" for host in ("localhost", "127.0.0.1")}
+        NoVNCHandler.allowed_origins = {f"http://{host}" for host in NoVNCHandler.allowed_hosts}
 
     # Detect our local IP (as reachable from the BMC)
     try:
@@ -1093,7 +1122,8 @@ async def main():
     http_thread.start()
     print(f"[HTTP] Serving noVNC on http://localhost:{args.web_port}")
 
-    proxy = WebSocketProxy('0.0.0.0', args.ws_port, args.bmc_host, args.vnc_port)
+    proxy = WebSocketProxy('0.0.0.0', args.ws_port, args.bmc_host, args.vnc_port,
+                           allowed_origins=NoVNCHandler.allowed_origins)
     ws_server = await proxy.start()
 
     print(f"\n{'='*50}")
