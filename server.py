@@ -1071,7 +1071,7 @@ def create_ikvm_html(novnc_dir, ws_port):
     <div id="observer_screen" hidden><img id="observer_image" alt="Shared remote console" hidden></div>
 
     <script type="module">
-        import RFB from './core/rfb.js?aten-video-recovery=4';
+        import RFB from './core/rfb.js?aten-video-recovery=5';
         import KeyTable from './core/input/keysym.js';
 
         import {{ enableConsoleSharing }} from './core/console-share.js';
@@ -1081,6 +1081,7 @@ def create_ikvm_html(novnc_dir, ws_port):
         let ownsConsole = false;
         let controllerToken = null;
         let connecting = null;
+        let reconnectTimer = null;
         const wsUrl = 'ws://' + window.location.hostname + ':{ws_port}';
         function controllerFetch(path, options = {{}}) {{
             const headers = new Headers(options.headers);
@@ -1161,6 +1162,7 @@ def create_ikvm_html(novnc_dir, ws_port):
 
         function connect(renew = false) {{
             if (!ownsConsole || connecting) return;
+            clearTimeout(reconnectTimer);
             connecting = openSession(renew).finally(() => {{ connecting = null; }});
         }}
 
@@ -1211,9 +1213,11 @@ def create_ikvm_html(novnc_dir, ws_port):
             rfb = connection;
             connection.scaleViewport = true;
             connection.resizeSession = false;
+            let connectedSince = null;
 
             connection.addEventListener('connect', () => {{
                 if (!ownsConsole) return;
+                connectedSince = performance.now();
                 const status = document.getElementById('status');
                 status.textContent = 'Connected to ' + info.host;
                 status.className = 'connected';
@@ -1230,8 +1234,13 @@ def create_ikvm_html(novnc_dir, ws_port):
                 rfb = null;
                 const status = document.getElementById('status');
                 if (ownsConsole && !document.getElementById('reconnect').disabled) {{
-                    status.textContent = 'Disconnected. Select Reconnect to try again.';
                     status.className = '';
+                    if (connectedSince !== null && performance.now() - connectedSince >= 5000) {{
+                        status.textContent = 'Disconnected. Reconnecting…';
+                        reconnectTimer = setTimeout(() => connect(true), 1500);
+                    }} else {{
+                        status.textContent = 'Disconnected. Select Reconnect to try again.';
+                    }}
                 }}
             }});
 
@@ -1384,6 +1393,7 @@ def create_ikvm_html(novnc_dir, ws_port):
             async () => {{
                 ownsConsole = false;
                 controllerToken = null;
+                clearTimeout(reconnectTimer);
                 stopSharing();
                 if (rfb) rfb.viewOnly = true;
                 await connecting;

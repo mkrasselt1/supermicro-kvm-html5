@@ -141,6 +141,7 @@ export default class RFB extends EventTargetMixin {
         this._atenFramePoll = null;
         this._atenKeepAlive = null;
         this._atenInputRefresh = null;
+        this._atenInputUntil = 0;
         this._rfbVeNCryptState = 0;
         this._rfbXvpVer = 0;
 
@@ -504,13 +505,16 @@ export default class RFB extends EventTargetMixin {
             const hid = XK2HID[keysym];
             if (hid !== undefined) {
                 RFB.messages.atenKeyEvent(this._sock, hid, down);
+                this._atenInputUntil = performance.now() + 2000;
                 if (this._atenInputRefresh === null) {
                     // Some ATEN sessions return stale or empty incremental frames
                     // after input. Coalesce keystrokes into a full-frame refresh.
+                    clearTimeout(this._atenFramePoll);
+                    this._atenFramePoll = null;
                     this._atenInputRefresh = setTimeout(() => {
                         this._atenInputRefresh = null;
                         this._requestAtenFrame(false);
-                    }, 300);
+                    }, 125);
                 }
             }
             return;
@@ -2783,11 +2787,12 @@ export default class RFB extends EventTargetMixin {
                         RFB.messages.fbUpdateRequest(this._sock, true, 0, 0,
                                                      this._fbWidth, this._fbHeight);
                     } else if (this._atenNoSignal) {
-                        if (this._atenFramePoll === null) {
+                        if (this._atenFramePoll === null && this._atenInputRefresh === null) {
+                            const delay = performance.now() < this._atenInputUntil ? 250 : 1000;
                             this._atenFramePoll = setTimeout(() => {
                                 this._atenFramePoll = null;
                                 this._requestAtenFrame(false);
-                            }, 1000);
+                            }, delay);
                         }
                     } else {
                         clearTimeout(this._atenFramePoll);
@@ -2874,9 +2879,9 @@ export default class RFB extends EventTargetMixin {
                 this._FBU.encoding >>= 0;
 
                 if (this._rfbAtenIKVM) {
-                    const noSignal = this._FBU.width === 64896 && this._FBU.height === 65056;
-                    if (this._atenNoSignal && !noSignal) this._atenHermonNeedsFullFrame = true;
-                    this._atenNoSignal = noSignal;
+                    // The Hermon decoder requests a full refresh when it sees a new
+                    // video mode. A short signal gap leaves the existing pixels intact.
+                    this._atenNoSignal = this._FBU.width === 64896 && this._FBU.height === 65056;
 
                     // ATEN iKVM uses encoding 0x00 when it means HERMON (0x59)
                     if (this._FBU.encoding === 0x00) {
