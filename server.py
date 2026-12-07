@@ -42,13 +42,17 @@ SCRIPT_DIR = Path(__file__).parent
 NOVNC_DIR = SCRIPT_DIR / "novnc"
 
 
-def make_ssl_context():
+def make_ssl_context(legacy_tls=False):
     """Create an SSL context that ignores certificate errors (BMC uses self-signed)."""
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     # Use a more permissive set of ciphers for old BMC firmware
     ctx.set_ciphers('DEFAULT:@SECLEVEL=0')
+    if legacy_tls:
+        # OpenSSL defines bit 2 as SSL_OP_LEGACY_SERVER_CONNECT.
+        # Older Python versions do not expose the constant.
+        ctx.options |= getattr(ssl, 'OP_LEGACY_SERVER_CONNECT', 0x4)
     try:
         ctx.minimum_version = ssl.TLSVersion.TLSv1
     except (AttributeError, ValueError):
@@ -56,17 +60,18 @@ def make_ssl_context():
     return ctx
 
 
-def ipmi_login(bmc_host, username, password):
+def ipmi_login(bmc_host, username, password, *, https_only=False, legacy_tls=False):
     """Login to the IPMI BMC web interface and return session cookie."""
 
     # Supermicro/ATEN BMCs use plaintext credentials in the POST body
     post_data = f"name={urllib.parse.quote(username)}&pwd={urllib.parse.quote(password)}"
 
-    for scheme in ['https', 'http']:
+    schemes = ('https',) if https_only else ('https', 'http')
+    for scheme in schemes:
         print(f"[AUTH] Trying {scheme}://{bmc_host}/cgi/login.cgi")
         try:
             if scheme == 'https':
-                ctx = make_ssl_context()
+                ctx = make_ssl_context(legacy_tls)
                 conn = http.client.HTTPSConnection(bmc_host, timeout=10, context=ctx)
             else:
                 conn = http.client.HTTPConnection(bmc_host, timeout=10)
@@ -84,7 +89,7 @@ def ipmi_login(bmc_host, username, password):
                         sid = header_value.split('SID=')[1].split(';')[0]
 
             if sid:
-                print(f"[AUTH] Login OK! SID={sid}")
+                print('[AUTH] Login OK')
                 return {'SID': sid}, body, scheme
             else:
                 print(f"[AUTH] No SID cookie in response (login may have failed)")
@@ -106,7 +111,6 @@ def load_jnlp_file(jnlp_path):
     main_class = root.find('.//application-desc')
     mc = main_class.get('main-class', '') if main_class is not None else ''
     print(f"[AUTH] Main class: {mc}")
-    print(f"[AUTH] Arguments: {args}")
 
     if 'KVMMain' in mc and len(args) >= 5:
         return {
@@ -133,7 +137,7 @@ def load_jnlp_file(jnlp_path):
     return None
 
 
-def get_ikvm_session(bmc_host, cookies, scheme='http'):
+def get_ikvm_session(bmc_host, cookies, scheme='http', *, legacy_tls=False):
     """Fetch the iKVM JNLP and extract session credentials."""
     import time
     sid = cookies.get('SID', '')
@@ -152,7 +156,7 @@ def get_ikvm_session(bmc_host, cookies, scheme='http'):
 
         try:
             if scheme == 'https':
-                ctx = make_ssl_context()
+                ctx = make_ssl_context(legacy_tls)
                 conn = http.client.HTTPSConnection(bmc_host, timeout=10, context=ctx)
             else:
                 conn = http.client.HTTPConnection(bmc_host, timeout=10)
@@ -194,7 +198,6 @@ def get_ikvm_session(bmc_host, cookies, scheme='http'):
 
             root = ET.fromstring(jnlp_content)
             args = [arg.text for arg in root.findall('.//argument')]
-            print(f"[AUTH] JNLP arguments: {args}")
 
             if len(args) >= 5:
                 return {
@@ -417,6 +420,7 @@ class NoVNCHandler(http.server.SimpleHTTPRequestHandler):
 
     bmc_sid = None
     bmc_scheme = 'https'
+    legacy_tls = False
     smb_server = None  # MiniSMBServer instance
     local_ip = None    # Our IP as seen from the BMC network
 
@@ -424,7 +428,7 @@ class NoVNCHandler(http.server.SimpleHTTPRequestHandler):
         """Make a POST request to the BMC's ipmi.cgi."""
         try:
             if self.bmc_scheme == 'https':
-                ctx = make_ssl_context()
+                ctx = make_ssl_context(self.legacy_tls)
                 conn = http.client.HTTPSConnection(self.bmc_host, timeout=10, context=ctx)
             else:
                 conn = http.client.HTTPConnection(self.bmc_host, timeout=10)
@@ -444,7 +448,7 @@ class NoVNCHandler(http.server.SimpleHTTPRequestHandler):
         """Make a request to any BMC CGI endpoint."""
         try:
             if self.bmc_scheme == 'https':
-                ctx = make_ssl_context()
+                ctx = make_ssl_context(self.legacy_tls)
                 conn = http.client.HTTPSConnection(self.bmc_host, timeout=10, context=ctx)
             else:
                 conn = http.client.HTTPConnection(self.bmc_host, timeout=10)
@@ -1000,6 +1004,10 @@ async def main():
                         help='Skip IPMI web auth, use credentials directly as ATEN session tokens')
     parser.add_argument('--jnlp', type=str, default=None,
                         help='Path to a console-redirection.jnlp file (skip web auth)')
+    parser.add_argument('--https-only', action='store_true',
+                        help='Require an HTTPS login and disable the HTTP fallback')
+    parser.add_argument('--legacy-tls', action='store_true',
+                        help='Allow initial TLS connections to legacy OpenSSL servers')
     args = parser.parse_args()
 
     if not HAS_WEBSOCKETS:
@@ -1016,7 +1024,7 @@ async def main():
         # Load session from a JNLP file
         session_info = load_jnlp_file(args.jnlp)
         if session_info:
-            print(f"\n[OK] Loaded from JNLP: user='{session_info['username']}', port={session_info['vnc_port']}")
+            print('[OK] Loaded session from JNLP')
             args.vnc_port = session_info['vnc_port']
             args.bmc_host = session_info['host']
         else:
@@ -1025,14 +1033,19 @@ async def main():
     elif not args.no_auth:
         # Step 1: Login to IPMI web interface
         print(f"\n[1/3] Logging into IPMI web interface...")
-        cookies, body, scheme = ipmi_login(args.bmc_host, args.username, args.password)
+        cookies, body, scheme = ipmi_login(
+            args.bmc_host, args.username, args.password,
+            https_only=args.https_only, legacy_tls=args.legacy_tls,
+        )
+        if args.https_only and not cookies.get('SID'):
+            sys.exit("BMC HTTPS login failed")
 
         # Step 2: Get iKVM session - try even without cookies (IP-based session)
         print(f"\n[2/3] Retrieving iKVM session...")
-        session_info = get_ikvm_session(args.bmc_host, cookies, scheme)
+        session_info = get_ikvm_session(args.bmc_host, cookies, scheme, legacy_tls=args.legacy_tls)
 
         if session_info:
-            print(f"\n[OK] Session: user='{session_info['username']}', port={session_info['vnc_port']}")
+            print('[OK] iKVM session ready')
             args.vnc_port = session_info['vnc_port']
         else:
             print(f"\n[WARN] Could not get JNLP session. Using direct credentials.")
@@ -1062,6 +1075,7 @@ async def main():
     NoVNCHandler.ws_port = args.ws_port
     NoVNCHandler.bmc_sid = session_info.get('username', '')  # SID = session token
     NoVNCHandler.bmc_scheme = scheme
+    NoVNCHandler.legacy_tls = args.legacy_tls
 
     # Detect our local IP (as reachable from the BMC)
     try:
