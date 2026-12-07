@@ -106,6 +106,20 @@ Standard noVNC doesn't support the ATEN iKVM protocol. This project adds:
 - **HID keycodes** — ATEN uses USB HID codes instead of X11 keysyms
 - **Custom message types** — Keepalive, session, video info messages that conflict with standard VNC message types
 
+## Shared view and control handoff
+
+Open the console at the same URL in another tab or browser. The viewer server
+assigns one controller, and additional viewers start read-only. Use
+**Request control** to give the controlling tab 30 seconds to approve or
+decline. Unanswered requests expire. Use **Take control now** to transfer
+control without approval. The server closes the old KVM connection before
+granting control to the new browser.
+
+Select **Share view** from the console to open a read-only tab in the same
+browser profile. Leave the controlling tab open. Only that tab connects to the
+BMC and sends input. Select **Stop sharing** there to end the shared view.
+The shared view stays in the same browser profile on the same device.
+
 ## Virtual Media
 
 Mount ISO images as a virtual CD-ROM visible to the server:
